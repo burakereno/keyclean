@@ -79,7 +79,10 @@ final class StatusBarController: NSObject {
             appState.loginItemManager.refresh()
             applyPreferredPopoverHeight(for: sender.window?.screen)
             popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
-            popover.contentViewController?.view.window?.makeKey()
+            // A mouse click can show the panel without taking keyboard focus from the active app.
+            if event?.type != .leftMouseUp {
+                popover.contentViewController?.view.window?.makeKey()
+            }
         }
     }
 
