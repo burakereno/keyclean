@@ -79,6 +79,18 @@ enum UpdateSecurity {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
+    static func acknowledgeLaunch(arguments: [String] = ProcessInfo.processInfo.arguments,
+                                  bundle: Bundle = .main) {
+        guard let i = arguments.firstIndex(of: "--keyclean-update"), i + 1 < arguments.count,
+              let id = UUID(uuidString: arguments[i + 1]),
+              let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else { return }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("keyclean-update-\(id.uuidString)", isDirectory: true)
+        let receipt = [id.uuidString, version, bundle.bundleURL.standardizedFileURL.path,
+                       String(ProcessInfo.processInfo.processIdentifier)].joined(separator: "\n") + "\n"
+        try? Data(receipt.utf8).write(to: directory.appendingPathComponent("ready"), options: .withoutOverwriting)
+    }
+
     static func launchInstaller(
         parentPID: Int32,
         dmgURL: URL,
@@ -90,6 +102,10 @@ enum UpdateSecurity {
         expectedSHA256: String
     ) throws {
         let workDirectory = dmgURL.deletingLastPathComponent()
+        let token = String(workDirectory.lastPathComponent.dropFirst("keyclean-update-".count))
+        guard let id = UUID(uuidString: token), workDirectory.lastPathComponent == "keyclean-update-\(id.uuidString)" else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
         let scriptURL = workDirectory.appendingPathComponent("install-update.sh")
         try installerScript.write(to: scriptURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes(
@@ -110,11 +126,42 @@ enum UpdateSecurity {
             burakTeamIdentifier,
             expectedSHA256,
             workDirectory.path,
+            id.uuidString,
         ]
         try process.run()
     }
 
-    private static let installerScript = #"""
+    static let launchCheck = #"""
+    launch_confirmed() {
+        local receipt="$WORK_DIR/ready" nonce version path pid
+        [ -f "$receipt" ] && [ ! -L "$receipt" ] || return 1
+        {
+            IFS= read -r nonce && IFS= read -r version && IFS= read -r path && IFS= read -r pid
+        } < "$receipt" || return 1
+        [ "$pid" = "${confirmedPID:-$pid}" ] || return 1
+        confirmedPID="$pid"
+        [ "$nonce" = "$TOKEN" ] && [ "$version" = "$EXPECTED_VERSION" ] &&
+            [ "$path" = "$TARGET" ] && [[ "$pid" =~ ^[1-9][0-9]*$ ]] &&
+            /bin/kill -0 "$pid" 2>/dev/null &&
+            [ "$(/bin/ps -ww -p "$pid" -o comm=)" = "$TARGET/Contents/MacOS/$EXECUTABLE_NAME" ]
+    }
+    """#
+
+    static let restoreBackup = #"""
+    restore_backup() {
+        if [ -d "$BACKUP_APP" ]; then
+            [ ! -e "$BACKUP_APP.failed" ] && [ ! -L "$BACKUP_APP.failed" ] || return 1
+            if [ -e "$TARGET" ]; then
+                /bin/mv "$TARGET" "$BACKUP_APP.failed" || return 1
+            fi
+            [ ! -e "$TARGET" ] && [ ! -L "$TARGET" ] || return 1
+            /bin/mv "$BACKUP_APP" "$TARGET" || return 1
+            /bin/rm -rf "$BACKUP_APP.failed"
+        fi
+    }
+    """#
+
+    static let installerScript = #"""
     #!/bin/bash
     set -uo pipefail
 
@@ -129,6 +176,8 @@ enum UpdateSecurity {
     EXPECTED_SHA256="$9"
     shift 9
     WORK_DIR="$1"
+    TOKEN="$2"
+    \#(launchCheck)
 
     LOG="$WORK_DIR/install.log"
     MOUNT_POINT="$WORK_DIR/mount"
@@ -147,19 +196,14 @@ enum UpdateSecurity {
         /bin/rmdir "$MOUNT_POINT" 2>/dev/null || true
     }
 
-    restore_backup() {
-        if [ -d "$BACKUP_APP" ]; then
-            /bin/rm -rf "$TARGET"
-            /bin/mv "$BACKUP_APP" "$TARGET" 2>/dev/null || true
-        fi
-    }
+    \#(restoreBackup)
 
     rollback() {
         cleanup_mount
         /bin/rm -rf "$STAGED_APP"
-        restore_backup
+        restore_backup || { echo "Recovery failed. Backup retained at $BACKUP_APP" >&2; exit 1; }
         if [ -d "$TARGET" ]; then
-            /usr/bin/open "$TARGET" 2>/dev/null || true
+            /usr/bin/open -n "$TARGET" 2>/dev/null || true
         fi
     }
 
@@ -186,7 +230,7 @@ enum UpdateSecurity {
         details=$(/usr/bin/codesign -dv --verbose=4 "$app" 2>&1) || fail "could not read app signature"
         team=$(printf '%s\n' "$details" | /usr/bin/sed -n 's/^TeamIdentifier=//p' | /usr/bin/tail -1)
         [ "$team" = "$EXPECTED_TEAM_ID" ] || fail "app TeamIdentifier mismatch"
-        requirement="=identifier \"$EXPECTED_BUNDLE_ID\" and anchor apple generic and certificate leaf[subject.OU] = \"$EXPECTED_TEAM_ID\""
+        requirement="=identifier \"$EXPECTED_BUNDLE_ID\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$EXPECTED_TEAM_ID\""
         /usr/bin/codesign --verify --deep --strict -R "$requirement" "$app" || fail "designated requirement failed"
         /usr/sbin/spctl --assess --type execute --verbose=4 "$app" || fail "Gatekeeper rejected app"
     }
@@ -205,7 +249,7 @@ enum UpdateSecurity {
     ACTUAL_SHA256=$(/usr/bin/shasum -a 256 "$DMG" | /usr/bin/awk '{print $1}') || fail "could not hash DMG"
     [ "$ACTUAL_SHA256" = "$EXPECTED_SHA256" ] || fail "DMG SHA-256 mismatch"
 
-    /usr/bin/codesign --verify --strict --verbose=2 "$DMG" || fail "strict DMG signature verification failed"
+    /usr/bin/codesign --verify --strict -R "=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"66K3EFBVB6\"" --verbose=2 "$DMG" || fail "strict DMG signature verification failed"
     DMG_DETAILS=$(/usr/bin/codesign -dv --verbose=4 "$DMG" 2>&1) || fail "could not read DMG signature"
     DMG_TEAM=$(printf '%s\n' "$DMG_DETAILS" | /usr/bin/sed -n 's/^TeamIdentifier=//p' | /usr/bin/tail -1)
     [ "$DMG_TEAM" = "$EXPECTED_TEAM_ID" ] || fail "DMG TeamIdentifier mismatch"
@@ -227,10 +271,14 @@ enum UpdateSecurity {
     fi
     /bin/mv "$STAGED_APP" "$TARGET" || fail "could not install staged app"
 
-    /usr/bin/open "$TARGET" || fail "could not request app launch"
+    /usr/bin/open -n "$TARGET" --args --keyclean-update "$TOKEN" || fail "could not request app launch"
     LAUNCHED=0
-    for _ in $(/usr/bin/seq 1 100); do
-        if /usr/bin/pgrep -x "$EXECUTABLE_NAME" >/dev/null 2>&1; then
+    for _ in $(/usr/bin/seq 1 200); do
+        if launch_confirmed; then
+            for _ in $(/usr/bin/seq 1 10); do
+                /bin/sleep 0.5
+                launch_confirmed || fail "new app exited during startup"
+            done
             LAUNCHED=1
             break
         fi

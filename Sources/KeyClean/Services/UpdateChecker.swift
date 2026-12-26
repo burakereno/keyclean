@@ -18,7 +18,7 @@ final class UpdateChecker: ObservableObject {
 
     @Published private(set) var latestVersion: String?
     @Published private(set) var downloadURL: URL?
-    private var manifestURL: URL?
+    private var checkedManifest: UpdateManifest?
     @Published private(set) var isChecking = false
     @Published private(set) var isDownloading = false
     @Published private(set) var downloadProgress: Double = 0
@@ -73,7 +73,16 @@ final class UpdateChecker: ObservableObject {
         await checkForUpdates(force: force, reportsErrors: true)
     }
 
+    private let flight = UpdateFlight()
+
     private func checkForUpdates(force: Bool, reportsErrors: Bool) async {
+        if !reportsErrors && updateAvailable { return }
+        await flight.run(manual: reportsErrors) { [self] in
+            await performCheck(force: force, reportsErrors: reportsErrors)
+        }
+    }
+
+    private func performCheck(force: Bool, reportsErrors: Bool) async {
         guard !isChecking else { return }
 
         let now = Date()
@@ -86,23 +95,23 @@ final class UpdateChecker: ObservableObject {
 
         lastCheckedAt = now
         isChecking = true
-        if reportsErrors {
+        if flight.report {
             lastError = nil
         }
 
         do {
-            let releaseInfo = try await Self.fetchLatestReleaseInfo()
+            let releaseInfo = try await Self.fetchLatestReleaseInfo(current: currentVersion)
             latestVersion = releaseInfo.version
             downloadURL = releaseInfo.downloadURL
-            manifestURL = releaseInfo.manifestURL
+            checkedManifest = releaseInfo.manifest
             lastError = nil
         } catch {
-            if reportsErrors {
+            if flight.report {
                 lastError = error.localizedDescription
             }
         }
 
-        let elapsed = Date().timeIntervalSince(now)
+        let elapsed = max(0, Date().timeIntervalSince(now))
         if elapsed < 0.5 {
             let remaining = Self.minimumVisibleCheckDuration - UInt64(elapsed * 1_000_000_000)
             try? await Task.sleep(nanoseconds: remaining)
@@ -118,54 +127,39 @@ final class UpdateChecker: ObservableObject {
             return
         }
 
-        guard !isDownloading else { return }
+        guard !isDownloading, updateAvailable, !isChecking else { return }
 
-        guard let downloadURL, let manifestURL, let latestVersion else {
+        guard let downloadURL, let manifest = checkedManifest, let latestVersion else {
             lastError = "Update download is unavailable."
             return
         }
 
+        guard !UpdateNetwork.throttled else { lastError = URLError(.resourceUnavailable).localizedDescription; return }
         isDownloading = true
         downloadProgress = 0
         lastError = nil
 
-        let task = URLSession.shared.downloadTask(with: downloadURL) { [weak self] tmpURL, response, error in
+        let workDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("keyclean-update-\(UUID().uuidString)", isDirectory: true)
+        let destination = workDirectory.appendingPathComponent(Self.assetName)
+        let task = UpdateNetwork.session.downloadTask(with: downloadURL) { tmpURL, response, error in
+            UpdateNetwork.observe(response)
+            let download = Result<Void, Error> {
+                if let error { throw error }
+                guard let tmpURL, let response = response as? HTTPURLResponse,
+                      response.statusCode == 200 else { throw UpdateError.badResponse }
+                try FileManager.default.createDirectory(at: workDirectory, withIntermediateDirectories: false,
+                                                        attributes: [.posixPermissions: 0o700])
+                try FileManager.default.moveItem(at: tmpURL, to: destination)
+            }
             Task { @MainActor in
-                guard let self else { return }
                 defer {
                     self.isDownloading = false
                     self.downloadProgress = 0
+                    self.progressObservation = nil
                 }
-
-                if let error {
-                    self.lastError = error.localizedDescription
-                    return
-                }
-
-                guard let tmpURL else {
-                    self.lastError = "Download failed"
-                    return
-                }
-
-                guard let httpResponse = response as? HTTPURLResponse,
-                      (200..<300).contains(httpResponse.statusCode)
-                else {
-                    self.lastError = UpdateError.badResponse.localizedDescription
-                    return
-                }
-
-                let workDirectory = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("keyclean-update-\(UUID().uuidString)", isDirectory: true)
-                let destination = workDirectory.appendingPathComponent(Self.assetName)
-
                 do {
-                    try FileManager.default.createDirectory(
-                        at: workDirectory,
-                        withIntermediateDirectories: false,
-                        attributes: [.posixPermissions: 0o700]
-                    )
-                    try FileManager.default.moveItem(at: tmpURL, to: destination)
-                    let manifest = try await Self.fetchManifest(at: manifestURL)
+                    try download.get()
                     let assetName = Self.assetName
                     let bundleIdentifier = Self.productionBundleIdentifier
                     try await Task.detached {
@@ -238,7 +232,7 @@ final class UpdateChecker: ObservableObject {
         return false
     }
 
-    private static func fetchLatestReleaseInfo() async throws -> UpdateReleaseInfo {
+    private static func fetchLatestReleaseInfo(current: String) async throws -> UpdateReleaseInfo {
         let latestURL = URL(string: "https://github.com/\(owner)/\(repo)/releases/latest")!
         var request = URLRequest(url: latestURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
         request.httpMethod = "HEAD"
@@ -246,33 +240,34 @@ final class UpdateChecker: ObservableObject {
         request.setValue("text/html", forHTTPHeaderField: "Accept")
         request.setValue("KeyClean-UpdateChecker", forHTTPHeaderField: "User-Agent")
 
-        let (_, response) = try await URLSession.shared.data(for: request)
+        let (_, response) = try await UpdateNetwork.data(request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw UpdateError.badResponse
         }
-        guard (200..<300).contains(httpResponse.statusCode) else {
+        guard httpResponse.statusCode == 200 else {
             throw UpdateError.badStatus(httpResponse.statusCode)
         }
         guard let resolvedURL = httpResponse.url else {
             throw UpdateError.missingVersion
         }
 
-        let releaseInfo = try releaseInfo(fromResolvedLatestURL: resolvedURL)
+        var releaseInfo = try releaseInfo(fromResolvedLatestURL: resolvedURL)
+        guard compare(releaseInfo.version, isNewerThan: current) else { return releaseInfo }
         try await validateDownloadURL(releaseInfo.downloadURL, assetName: assetName)
-        try await validateDownloadURL(releaseInfo.manifestURL, assetName: manifestName)
+        let manifest = try await fetchManifest(at: releaseInfo.manifestURL)
+        guard manifest.version == releaseInfo.version, manifest.asset == assetName,
+              manifest.bundleIdentifier == productionBundleIdentifier,
+              manifest.teamIdentifier == UpdateSecurity.burakTeamIdentifier,
+              manifest.sha256.utf8.count == 64,
+              manifest.sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+        else { throw UpdateError.invalidManifest }
+        releaseInfo.manifest = manifest
         return releaseInfo
     }
 
     static func releaseInfo(fromResolvedLatestURL url: URL) throws -> UpdateReleaseInfo {
-        let tag = url.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard tag != "latest" else {
-            throw UpdateError.missingVersion
-        }
-
-        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
-        guard !version.isEmpty else {
-            throw UpdateError.missingVersion
-        }
+        guard let tag = UpdateNetwork.tag(url) else { throw UpdateError.missingVersion }
+        let version = String(tag.dropFirst())
 
         let downloadURL = URL(string: "https://github.com/\(owner)/\(repo)/releases/download/\(tag)/\(assetName)")!
         let manifestURL = URL(string: "https://github.com/\(owner)/\(repo)/releases/download/\(tag)/\(manifestName)")!
@@ -285,9 +280,9 @@ final class UpdateChecker: ObservableObject {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("KeyClean-UpdateChecker", forHTTPHeaderField: "User-Agent")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await UpdateNetwork.data(request)
         guard let httpResponse = response as? HTTPURLResponse,
-              (200..<300).contains(httpResponse.statusCode)
+              httpResponse.statusCode == 200
         else {
             throw UpdateError.badResponse
         }
@@ -304,14 +299,14 @@ final class UpdateChecker: ObservableObject {
         request.timeoutInterval = 12
         request.setValue("KeyClean-UpdateChecker", forHTTPHeaderField: "User-Agent")
 
-        let (_, response) = try await URLSession.shared.data(for: request)
+        let (_, response) = try await UpdateNetwork.data(request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw UpdateError.badResponse
         }
         if httpResponse.statusCode == 404 {
             throw UpdateError.missingAsset(assetName)
         }
-        guard (200..<300).contains(httpResponse.statusCode) else {
+        guard httpResponse.statusCode == 200 else {
             throw UpdateError.badStatus(httpResponse.statusCode)
         }
     }
@@ -350,4 +345,5 @@ struct UpdateReleaseInfo: Equatable {
     let version: String
     let downloadURL: URL
     let manifestURL: URL
+    var manifest: UpdateManifest? = nil
 }

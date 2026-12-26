@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appState.refreshPermissions()
         appState.registerForAccessibilityIfNeeded()
         UpdateChecker.shared.start()
+        UpdateSecurity.acknowledgeLaunch()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
